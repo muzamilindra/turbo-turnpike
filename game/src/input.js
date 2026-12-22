@@ -1,53 +1,92 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Keyboard and mouse state with one-frame edge detection. Keys map to driving controls and
+// menu actions; clicks arrive in canvas coordinates so the HUD can hit-test its buttons.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+export const KEYS = {
+  up: ['ArrowUp', 'KeyW'],
+  down: ['ArrowDown', 'KeyS'],
+  left: ['ArrowLeft', 'KeyA'],
+  right: ['ArrowRight', 'KeyD'],
+  drift: ['ShiftLeft', 'ShiftRight', 'Space'],
+  item: ['KeyE'],
+  restart: ['KeyR'],
+  pause: ['KeyP', 'Escape'],
+  confirm: ['Enter', 'Space'],
+};
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+const PREVENT = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab']);
 
-export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
+export function createInput(canvas) {
+  const held = new Set();
+  const pressedEdges = new Set();
+  let clicks = [];
+  let mouse = { x: 0, y: 0, inside: false };
+
+  function toCanvas(event) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = 1280 / (rect.width || 1280);
+    const scaleY = 720 / (rect.height || 720);
+    return { x: (event.clientX - rect.left) * scaleX, y: (event.clientY - rect.top) * scaleY };
+  }
 
   window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
+    if (PREVENT.has(event.code)) event.preventDefault();
+    if (!held.has(event.code)) pressedEdges.add(event.code);
+    held.add(event.code);
   });
   window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
+    held.delete(event.code);
   });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
   window.addEventListener('blur', () => {
-    left = false;
-    right = false;
+    held.clear();
   });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
+  canvas.addEventListener('mousemove', (event) => {
+    mouse = { ...toCanvas(event), inside: true };
+  });
+  canvas.addEventListener('mousedown', (event) => {
+    const p = toCanvas(event);
+    mouse = { ...p, inside: true };
+    clicks.push(p);
   });
 
+  function any(codes) {
+    for (const code of codes) if (held.has(code)) return true;
+    return false;
+  }
+
+  function anyPressed(codes) {
+    for (const code of codes) if (pressedEdges.has(code)) return true;
+    return false;
+  }
+
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
+    get mouse() {
+      return mouse;
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    held,
+    anyPressed,
+    down: (codes) => any(codes),
+    takeClicks() {
+      const out = clicks;
+      clicks = [];
+      return out;
+    },
+    controls() {
+      const left = any(KEYS.left) ? 1 : 0;
+      const right = any(KEYS.right) ? 1 : 0;
+      return {
+        steer: right - left,
+        throttle: any(KEYS.up) ? 1 : 0,
+        brake: any(KEYS.down) ? 1 : 0,
+        drift: any(KEYS.drift),
+        itemUse: false,
+      };
+    },
+    endFrame() {
+      pressedEdges.clear();
     },
   };
+}
+
+export function pointInRect(point, rect) {
+  return point.x >= rect.x && point.x <= rect.x + rect.w && point.y >= rect.y && point.y <= rect.y + rect.h;
 }

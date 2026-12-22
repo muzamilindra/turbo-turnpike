@@ -1,79 +1,227 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// The four staged screenshot scenes (and the title-screen diorama), each built deterministically
+// from the fixed seed so a screenshot URL always paints the exact same settled frame.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { ITEM_BOX_ROWS, LAPS, OIL_LIFETIME, OIL_RADIUS } from './config.js';
+import { computeRanks, createRace } from './race.js';
+import { pointAtDistance, surfaceAt, TRACK } from './track.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
+function findCornerProgress(minP, maxP) {
+  let bestP = minP;
+  let bestCurve = -1;
+  const count = TRACK.pts.length;
+  for (let i = 0; i < count; i++) {
+    const p = TRACK.cum[i] / TRACK.length;
+    if (p < minP || p > maxP) continue;
+    const c = Math.abs(TRACK.curvature[i]);
+    if (c > bestCurve) {
+      bestCurve = c;
+      bestP = p;
     }
   }
-  return Infinity;
+  return bestP;
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
+function placeKart(kart, progress, lateral, speed = 0, angleOffset = 0) {
+  const p = pointAtDistance(progress * TRACK.length, lateral);
+  kart.x = p.x;
+  kart.y = p.y;
+  kart.angle = p.angle + angleOffset;
+  kart.vx = Math.cos(p.angle) * speed;
+  kart.vy = Math.sin(p.angle) * speed;
+  kart.progress = p.progress;
+  kart.prevProgress = p.progress;
+  kart.surface = surfaceAt(p.x, p.y);
+  kart.drift.active = false;
+  kart.drift.charge = 0;
+  kart.spinTimer = 0;
+  kart.boostTimer = 0;
+  kart.boostKind = '';
+  kart.item = null;
+  kart.itemFresh = 0;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+function setupGrid(race) {
+  race.state = 'countdown';
+  race.countdown = 2.35;
+  race.clock = 0;
+  race.goFlash = 0;
+  race.finishAnim = 0;
+  race.slicks = [];
+  race.bolts = [];
+  for (const box of race.boxes) {
+    box.active = true;
+    box.burst = 0;
+    box.respawn = 0;
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
-  }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  computeRanks(race);
 }
+
+function setupDrift(race) {
+  race.state = 'racing';
+  race.countdown = 0;
+  race.goFlash = 0;
+  race.clock = 64.2;
+  race.finishAnim = 0;
+  race.slicks = [];
+  race.bolts = [];
+  const p = findCornerProgress(0.14, 0.33);
+  const idx = Math.max(0, Math.min(TRACK.pts.length - 1, Math.round(p * TRACK.pts.length)));
+  const curve = TRACK.curvature[idx] || 0;
+  const dir = Math.sign(curve) || -1;
+  const player = race.player;
+
+  // Player mid-drift, angled into the corner with sparks and a partly filled charge.
+  placeKart(player, p, -16, 290);
+  player.angle += dir * 0.4;
+  player.lap = 2;
+  player.completedLaps = 1;
+  player.drift = { active: true, dir, charge: 0.58, timer: 1.1 };
+  player.item = 'rocket';
+  player.itemFresh = 0.7;
+  player.boostTimer = 0;
+  player.boostKind = '';
+
+  // One rival well ahead with big boost flames.
+  const ahead = race.karts[2];
+  placeKart(ahead, p + 0.075, -24, 328);
+  ahead.lap = 2;
+  ahead.completedLaps = 1;
+  ahead.boostTimer = 0.9;
+  ahead.boostKind = 'orange';
+  ahead.item = null;
+
+  const others = race.karts.filter((k) => k !== player && k !== ahead);
+  const offsets = [-0.028, -0.052, -0.078, -0.104, -0.13, -0.156];
+  const lats = [24, -30, 8, -20, 30, -6];
+  others.forEach((k, i) => {
+    placeKart(k, p + offsets[i], lats[i], 276 + (i % 3) * 8);
+    k.lap = 2;
+    k.completedLaps = 1;
+  });
+  // A couple of karts hold items for visual variety.
+  others[0].item = 'bolt';
+  others[0].itemFresh = 0.4;
+  others[1].item = 'oil';
+  others[1].itemFresh = 0.4;
+  computeRanks(race);
+}
+
+function setupItems(race) {
+  race.state = 'racing';
+  race.countdown = 0;
+  race.goFlash = 0;
+  race.clock = 9.8;
+  race.finishAnim = 0;
+  race.slicks = [];
+  race.bolts = [];
+  for (const box of race.boxes) {
+    box.active = true;
+    box.burst = 0;
+    box.respawn = 0;
+  }
+  const rowP = ITEM_BOX_ROWS[0];
+  const p = rowP + 0.015;
+  const player = race.player;
+  placeKart(player, p, -14, 250);
+  player.lap = 1;
+  player.completedLaps = 0;
+  player.checkpoints = 0;
+  player.item = 'oil';
+  player.itemFresh = 1.15;
+
+  // Burst the box the player just clipped on the left of the row.
+  const burstBox = race.boxes[0];
+  burstBox.active = false;
+  burstBox.respawn = 3.9;
+  burstBox.burst = 0.25;
+
+  // Two rivals ahead and two close behind in distinct colours.
+  const ahead1 = race.karts[2];
+  const ahead2 = race.karts[4];
+  placeKart(ahead1, p + 0.026, -26, 262);
+  placeKart(ahead2, p + 0.048, -8, 268);
+  const behind1 = race.karts[1];
+  const behind2 = race.karts[3];
+  placeKart(behind1, p - 0.028, 18, 258);
+  placeKart(behind2, p - 0.04, -24, 255);
+  const rest = race.karts.filter((k) => ![player, ahead1, ahead2, behind1, behind2].includes(k));
+  placeKart(rest[0], p - 0.06, 4, 250);
+  placeKart(rest[1], p - 0.085, -16, 248);
+  placeKart(rest[2], p - 0.11, 22, 245);
+  for (const k of race.karts) {
+    k.lap = 1;
+    k.completedLaps = 0;
+  }
+  // Oil slick on the track as a preview of the held item.
+  const slickP = pointAtDistance((p + 0.028) * TRACK.length, 24);
+  race.slicks.push({
+    x: slickP.x, y: slickP.y, ownerId: player.id, age: 2, life: OIL_LIFETIME - 2,
+    radius: OIL_RADIUS, wobble: 0.6, triggeredBy: -1,
+  });
+  computeRanks(race);
+}
+
+function setupFinish(race) {
+  race.state = 'finished';
+  race.countdown = 0;
+  race.goFlash = 0;
+  race.clock = 78.4;
+  race.finishAnim = 1.15;
+  race.slicks = [];
+  race.bolts = [];
+  const player = race.player;
+  placeKart(player, 0.014, -4, 280);
+  player.lap = LAPS;
+  player.completedLaps = LAPS;
+  player.checkpoints = 0;
+  player.finished = true;
+  player.finishTime = 78.4;
+  player.item = null;
+  player.itemFresh = 0;
+  const rivals = race.karts.filter((k) => k !== player);
+  const behind = [
+    [0.975, 20], [0.962, -22], [0.949, 6], [0.93, -14], [0.915, 24], [0.9, -4], [0.885, 16],
+  ];
+  rivals.forEach((k, i) => {
+    placeKart(k, behind[i][0], behind[i][1], 260);
+    k.lap = LAPS;
+    k.completedLaps = LAPS - 1;
+    k.finished = false;
+    k.finishTime = null;
+  });
+  computeRanks(race);
+  player.rank = 1;
+  const scores = [78.4, 79.1, 80.3, 81.0];
+  const top = [player, rivals[0], rivals[1], rivals[2]];
+  top.forEach((k, i) => {
+    k.rank = i + 1;
+    k.finished = true;
+    k.finishTime = scores[i];
+  });
+  race.finishStandings = top.map((k, i) => ({
+    id: k.id, name: k.name, number: k.number, color: k.color,
+    isPlayer: k.isPlayer, finished: true, finishTime: scores[i], rank: i + 1,
+  }));
+  race.finishOrder = top.slice();
+}
+
+const BUILDERS = { grid: setupGrid, drift: setupDrift, items: setupItems, finish: setupFinish };
+
+export function stageShot(name, seed = 7) {
+  const race = createRace(seed);
+  const builder = BUILDERS[name] ?? setupGrid;
+  builder(race);
+  race.shotName = name;
+  race.shotTime = name === 'grid' ? 0.6 : name === 'drift' ? 1.4 : name === 'items' ? 0.95 : 1.6;
+  return race;
+}
+
+export function stageTitleScene(seed = 7) {
+  const race = createRace(seed);
+  setupDrift(race);
+  race.shotName = 'title';
+  race.shotTime = 1.2;
+  return race;
+}
+
+export const SHOT_NAMES = Object.keys(BUILDERS);
